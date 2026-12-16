@@ -96,6 +96,7 @@ invariance there.
 | NVIDIA GB300 | — | — | — | ✅ Validated | — |
 | NVIDIA H100 | ✅ Validated | — | — | — | — |
 | AMD MI355X | ✅ Validated | — | — | — | — |
+| Huawei Ascend 950DT | — | — | — | — | ✅ Validated |
 
 - `—`: not verified yet.
 - GB200 runs: DeepSeek-V4-Flash 100 RL steps on 32 GPUs; DeepSeek-V4.1-Flash
@@ -107,6 +108,10 @@ invariance there.
 - AMD MI355X: [verl#8505](https://github.com/verl-project/verl/pull/8505),
   36 RL steps at diff 0 (4 nodes × 8);
   see [the recipe by hardware](cases/deepseek-v4-flash/recipe.md).
+- Huawei Ascend 950DT: Qwen4-35B-A3B (`verl` + `FSDPTurbo`), 50 online GRPO
+  updates with `0 / 6,357,616` FP32 bit mismatches at both rollout↔old-policy
+  and old-policy↔actor boundaries (8 × Ascend 950DT);
+  see [the Ascend case](cases/qwen4-35b-a3b/ascend/README.md).
 
 ## Code branches
 
