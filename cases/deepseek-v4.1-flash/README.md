@@ -182,3 +182,4 @@ The agentic step time itself is set by sandbox and tool latency; see
 | [Long runs](reports/long-runs.md) | DAPO long run, first attempt, trainer memory leak found on the earlier branch |
 | [Weight sync](reports/weight-sync.md) | Profile of the 106 s sync and the changes that bring it to about 9 s |
 | [SWE-bench Pro agentic RL](reports/swe-agentic-rl.md) | Recipe and deviations from the uni-agent recipe, prefix-hit replay, cold start, 128K, speed, vision sentinel ids |
+| [Cross-arch & Hopper SKU parity (GB200 ↔ H200 / H20-3e)](xarch-gb200-h200.md) | Forward parity across GB200 ↔ H200 (`vllm/deepseek-v4.1-flash-xarch`), Route B K256/Layer-6 replay (`perf/deepseek-v4.1-flash-humming-k256`), H20-3e ↔ H200 cross-SKU results, and `sparse_disk/2` delta weight sync |
