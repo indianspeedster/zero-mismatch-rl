@@ -1,5 +1,7 @@
 # DeepSeek-V4.1-Flash: Cross-Arch (GB200 ↔ H200) and Hopper Cross-SKU (H20-3e ↔ H200)
 
+*Contributors: Zhen Guo (NVIDIA), Qiaorui Chen (NVIDIA), Yan Bai (NVIDIA), and Ao Shen (Inferact). Companion blog PR: [vllm-project/vllm-project.github.io#472](https://github.com/vllm-project/vllm-project.github.io/pull/472).*
+
 Bitwise-identical forward inference (`0 bit diff`) for the full 552B **DeepSeek-V4.1-Flash** model (40 layers, 384 routed experts, `E_local=48`, vocab `129,280`) across heterogeneous NVIDIA GPUs:
 
 1. **Cross-generation (GB200 SM100 ↔ H200 SM90)**: full-model `DP8/EP8` forward parity under pure framework defaults (`FULL_AND_PIECEWISE` CUDA graphs, `kv=auto`), plus same-trace exclusive attribution and an asymmetric emulation study (Route B).
