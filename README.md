@@ -95,6 +95,7 @@ invariance there.
 | NVIDIA GB200 | ✅ Validated | ✅ Validated | ✅ Validated | — | ✅ Validated |
 | NVIDIA GB300 | — | — | — | ✅ Validated | — |
 | NVIDIA H100 | ✅ Validated | — | — | — | — |
+| NVIDIA H200 / H20-3e | — | 🧪 Cross-arch / cross-SKU | — | — | — |
 | AMD MI355X | ✅ Validated | — | — | — | — |
 | Huawei Ascend 950DT | — | — | — | — | ✅ Validated |
 
@@ -105,6 +106,13 @@ invariance there.
 - GB300 runs: Kimi-K3.1 100 RL steps on 4 nodes × 4 GPUs (rollout DP16/EP16,
   actor PP4×EP4); BI-on/off rollout comparison on 4 nodes (rollout 2 × TP8/EP8).
 - H100: DeepSeek-V4-Flash with the `--hardware h100` preset (8 nodes × 8, CP2).
+- H200 / H20-3e: DeepSeek-V4.1-Flash forward parity across GB200 ↔ H200 (`0/240`
+  positions, `0/480` full-vocab FP32 tensors on 8× H200 `DP8` ↔ 8× GB200 `PCP8`;
+  independent Megatron backward and GB200 ↔ H200 weight sync not yet run;
+  cross-arch TPOT overhead `+52%` to `+148%`) and same-gen Hopper cross-SKU
+  parity on 8× H20-3e (143 GB) ↔ 8× H200 (`600/600` full-vocab capture SHA-256
+  matches; standard 96 GB H20 native-batch validation pending);
+  see [cross-arch and Hopper SKU notes](cases/deepseek-v4.1-flash/xarch-gb200-h200.md).
 - AMD MI355X: [verl#8505](https://github.com/verl-project/verl/pull/8505),
   36 RL steps at diff 0 (4 nodes × 8);
   see [the recipe by hardware](cases/deepseek-v4-flash/recipe.md).
@@ -119,6 +127,7 @@ invariance there.
 |---|---|---|---|---|
 | DeepSeek-V4-Flash | [`vllm/deepseek-v4-flash`](../../tree/vllm/deepseek-v4-flash) ([changes](../../commit/vllm/deepseek-v4-flash)) | [`megatron/deepseek-v4-flash`](../../tree/megatron/deepseek-v4-flash) ([changes](../../commit/megatron/deepseek-v4-flash)) | [`verl/deepseek-v4-flash`](../../tree/verl/deepseek-v4-flash) ([changes](../../commit/verl/deepseek-v4-flash)) | — |
 | DeepSeek-V4.1-Flash | [`vllm/deepseek-v4.1-flash`](../../tree/vllm/deepseek-v4.1-flash) ([changes](../../commit/vllm/deepseek-v4.1-flash)) | [`megatron/deepseek-v4.1-flash`](../../tree/megatron/deepseek-v4.1-flash) ([changes](../../commit/megatron/deepseek-v4.1-flash)) | [`verl/deepseek-v4.1-flash`](../../tree/verl/deepseek-v4.1-flash) ([changes](../../commit/verl/deepseek-v4.1-flash)) | — |
+| DeepSeek-V4.1-Flash (GB200 ↔ H200 / Hopper, [results](cases/deepseek-v4.1-flash/xarch-gb200-h200.md)) | [`vllm/deepseek-v4.1-flash-xarch`](../../tree/vllm/deepseek-v4.1-flash-xarch) ([changes](../../commit/vllm/deepseek-v4.1-flash-xarch)) | — | — | [`perf/deepseek-v4.1-flash-humming-k256`](../../tree/perf/deepseek-v4.1-flash-humming-k256) ([changes](../../commit/perf/deepseek-v4.1-flash-humming-k256)) |
 | Nemotron | [`vllm/nemotron`](../../tree/vllm/nemotron) ([changes](../../commit/vllm/nemotron)) | [`megatron/nemotron`](../../tree/megatron/nemotron) ([changes](../../commit/megatron/nemotron)) | [`verl/nemotron`](../../tree/verl/nemotron) ([changes](../../commit/verl/nemotron)) | [`uni-agent/nemotron`](../../tree/uni-agent/nemotron) ([changes](../../commit/uni-agent/nemotron)) |
 | Kimi-K3.1 | [`vllm/kimi-k3.1`](../../tree/vllm/kimi-k3.1) | [`megatron/kimi-k3.1`](../../tree/megatron/kimi-k3.1) | [`verl/kimi-k3.1`](../../tree/verl/kimi-k3.1) | — |
 | Qwen4-35B-A3B | [`vllm/qwen4-35b-a3b`](../../tree/vllm/qwen4-35b-a3b) ([changes](../../commit/vllm/qwen4-35b-a3b)) | [`megatron/qwen4-35b-a3b`](../../tree/megatron/qwen4-35b-a3b) ([changes](../../commit/megatron/qwen4-35b-a3b)) | — | [`skyrl/qwen4-35b-a3b`](../../tree/skyrl/qwen4-35b-a3b) ([changes](../../commit/skyrl/qwen4-35b-a3b)) |
