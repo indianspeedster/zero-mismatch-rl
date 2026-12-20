@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Full-model parity: gfx942 run vs recorded MI350X rollout_step0_v48_amd.json.
+"""Full-model parity: a run on one chip vs a reference trajectory file from the other chip.
 
   full_parity.py collect --base-url http://127.0.0.1:8000 --model NAME \
-      --recorded recorded/rollout_step0_v48_amd.json --out out/parity_mi300x.json
-  full_parity.py compare out/parity_mi300x.json recorded/rollout_step0_v48_amd.json
+      --recorded REFERENCE.json --out RUN.json
+  full_parity.py compare RUN.json REFERENCE.json
+
+No reference file is shipped with this branch; any path is accepted.
+REFERENCE.json = {"trajectories": [{"name", "prompt" (text), "prompt_ids",
+"generated_ids", "generated_text", "rollout_logprobs_u32"}, ...]}, written on
+the reference chip by a greedy run (FP32 log-prob of each generated token as a
+u32 bit pattern, see u32h). This script reads such a file; it does not write
+one: the reference run is made with the step-0 rollout recorder of the RL
+driver (run_mlite_full552b_rl.py, in the mLite/Megatron branch).
 
 collect sends, for each recorded trajectory, one request at a time:
   A. free:   the recorded request exactly (text prompt, max_tokens 16,
