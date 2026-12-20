@@ -3,8 +3,8 @@
 """Full-model parity: gfx942 run vs recorded MI350X rollout_step0_v48_amd.json.
 
   full_parity.py collect --base-url http://127.0.0.1:8000 --model NAME \
-      --recorded recorded/rollout_step0_v48_amd.json --out out/full942.json
-  full_parity.py compare out/full942.json recorded/rollout_step0_v48_amd.json
+      --recorded recorded/rollout_step0_v48_amd.json --out out/parity_mi300x.json
+  full_parity.py compare out/parity_mi300x.json recorded/rollout_step0_v48_amd.json
 
 collect sends, for each recorded trajectory, one request at a time:
   A. free:   the recorded request exactly (text prompt, max_tokens 16,
