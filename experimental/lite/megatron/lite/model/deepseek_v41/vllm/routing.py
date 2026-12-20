@@ -8,6 +8,28 @@ class _Route(torch.autograd.Function):
     def forward(ctx, logits, bias, tokens, table, topk, factor):
         if not logits.is_cuda:
             raise RuntimeError('Deployment routing requires CUDA')
+        from .xvendor_dispatch import get_xv, is_xvendor_mode
+
+        if is_xvendor_mode() and table is None:
+            if logits.shape[0]:
+                weights, ids = get_xv().moe_route_sqrtsoftplus_topk(
+                    logits.float().contiguous(),
+                    bias.float().contiguous() if bias is not None else None,
+                    None,
+                    None,
+                    None,
+                    int(topk),
+                    float(factor),
+                    0,
+                )
+            else:
+                ids = torch.empty((0, topk), device=logits.device, dtype=torch.int32)
+                weights = torch.empty((0, topk), device=logits.device, dtype=torch.float32)
+            ctx.save_for_backward(logits, ids)
+            ctx.factor = factor
+            ctx.mark_non_differentiable(ids)
+            return weights, ids
+
         from vllm import _custom_ops
         from vllm.model_executor.layers.fused_moe.router.dsv4_topk import (
             can_use_dsv4_topk,

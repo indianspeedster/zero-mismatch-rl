@@ -42,6 +42,17 @@ def _fused(owners):
 def _wgrad_into_main_grad(owners, grad, activation):
     """Lite's TE Linear fused wgrad: ``main_grad += grad.T @ activation`` for each owner's
     row block, one FP32-accumulating GEMM per owner parameter."""
+    from .xvendor_dispatch import has_te
+
+    if not has_te():
+        start = 0
+        for owner in owners:
+            rows = owner.shape[0] if len(owners) > 1 else grad.shape[1]
+            part = grad if len(owners) == 1 else grad[:, start : start + rows].contiguous()
+            owner.main_grad.view(rows, -1).add_(tc_mm(part.T, activation, torch.float32))
+            start += rows
+        return
+
     from transformer_engine.pytorch.cpp_extensions import general_gemm
 
     start = 0
@@ -90,34 +101,75 @@ class _MXFP8Linear(torch.autograd.Function):
         if not x.is_cuda or not weight.is_cuda:
             raise RuntimeError("Deployment MXFP8 linear requires CUDA")
         ctx.owners, ctx.like, ctx.row_perm = owners, _like(weight), row_perm
+        flat = x.reshape(-1, x.shape[-1])
+        ctx.input_shape, ctx.weight_dtype = x.shape, weight.dtype
+        if not flat.shape[0]:
+            ctx.compact, ctx.xv_compact, ctx.input_dtype = False, False, x.dtype
+            ctx.save_for_backward(flat, weight.to(x.dtype))
+            return x.new_empty((*x.shape[:-1], weight.shape[0]))
+
+        from .weights import encoded
+        from .xvendor_dispatch import (
+            canonical_fp8_block,
+            is_xarch_mode,
+            is_xvendor_mode,
+            xv_dense_linear_bf16,
+        )
+
+        if is_xvendor_mode():
+            packed, weight_scales = encoded(
+                owners or (weight,), 'xv_block_fp8', lambda: canonical_fp8_block(weight)
+            )
+            kernel_codes = packed
+            kernel_scales = weight_scales
+            w_scale_rows = 32
+            if row_perm is not None:
+                kernel_codes = (
+                    packed.view(torch.uint8).index_select(0, row_perm).view(packed.dtype)
+                )
+                kernel_scales = (
+                    weight_scales.view(torch.uint8)
+                    .repeat_interleave(32, dim=0)
+                    .index_select(0, row_perm)
+                )
+                w_scale_rows = 1
+            output = xv_dense_linear_bf16(
+                flat.bfloat16(), kernel_codes, kernel_scales, w_scale_rows
+            ).to(x.dtype)
+            ctx.compact, ctx.xv_compact, ctx.input_dtype = False, True, x.dtype
+            ctx.save_for_backward(flat.bfloat16(), packed, weight_scales)
+            return output.reshape(*x.shape[:-1], weight.shape[0])
+
         from vllm.model_executor.kernels.linear.mxfp8.batch_invariant import _uses_tensor_core
         from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
             mxfp8_e4m3_quantize,
             swizzle_mxfp8_scale,
         )
 
-        flat = x.reshape(-1, x.shape[-1])
-        ctx.input_shape, ctx.weight_dtype = x.shape, weight.dtype
-        if not flat.shape[0]:
-            ctx.save_for_backward(flat, weight.to(x.dtype))
-            return x.new_empty((*x.shape[:-1], weight.shape[0]))
-        tc = _uses_tensor_core(tuple(weight.shape))
+        tc = False if is_xarch_mode() else _uses_tensor_core(tuple(weight.shape))
         if activation is None:
             codes, scales = mxfp8_e4m3_quantize(flat, is_sf_swizzled_layout=tc)
         else:
             if not tc:
-                raise ValueError("Swizzled prequant requires the tensor-core consumer")
-            codes, scales = activation.data.reshape(flat.shape), activation.scale
+                codes = activation.data.reshape(flat.shape)
+                scales = (
+                    activation.scale
+                    if activation.scale.shape == (flat.shape[0], flat.shape[1] // 32)
+                    else _row_scales(activation.scale, *flat.shape)
+                )
+            else:
+                codes, scales = activation.data.reshape(flat.shape), activation.scale
         raw = _row_scales(scales, *flat.shape) if tc else scales
 
         def encode():
-            packed, weight_scales = quantize_block_fp8(weight, (32, 32), scale_format="e8m0")
+            if is_xarch_mode():
+                packed, weight_scales = canonical_fp8_block(weight)
+            else:
+                packed, weight_scales = quantize_block_fp8(weight, (32, 32), scale_format="e8m0")
             row_scales = weight_scales.view(torch.uint8).repeat_interleave(32, dim=0)
             if tc:
                 row_scales = swizzle_mxfp8_scale(row_scales, *weight.shape)
             return packed, weight_scales, row_scales
-
-        from .weights import encoded
 
         packed, weight_scales, row_scales = encoded(owners or (weight,), 'block_fp8', encode)
         kernel_codes = packed
@@ -137,13 +189,17 @@ class _MXFP8Linear(torch.autograd.Function):
             from vllm.model_executor.kernels.batch_invariant import block32_scaled_mm
 
             output = block32_scaled_mm(codes, scales, kernel_codes, row_scales, x.dtype)
-        ctx.compact, ctx.input_dtype = True, x.dtype
+        ctx.compact, ctx.xv_compact, ctx.input_dtype = True, False, x.dtype
         ctx.save_for_backward(codes, raw, packed, weight_scales)
         return output.reshape(*x.shape[:-1], weight.shape[0])
 
     @staticmethod
     def backward(ctx, grad):
-        if getattr(ctx, 'compact', False):
+        if getattr(ctx, 'xv_compact', False):
+            flat_bf16, packed, scales = ctx.saved_tensors
+            activation = flat_bf16.to(ctx.input_dtype)
+            weight = dequantize_block_fp8(packed, scales, (32, 32)).to(ctx.input_dtype)
+        elif getattr(ctx, 'compact', False):
             codes, raw, packed, scales = ctx.saved_tensors
             activation = (
                 (
@@ -188,14 +244,22 @@ class _BF16Linear(torch.autograd.Function):
         if not x.is_cuda or not weight.is_cuda:
             raise RuntimeError("Deployment BF16 linear requires CUDA")
         ctx.owners, ctx.like = owners, _like(weight)
-        from vllm.model_executor.kernels.linear.cute_dsl.batch_invariant import bf16_fixed_mm
-
         compute = weight.bfloat16()
         ctx.save_for_backward(x, compute)
         ctx.weight_dtype = weight.dtype
-        if not x.reshape(-1, x.shape[-1]).shape[0]:
+        flat = x.reshape(-1, x.shape[-1])
+        if not flat.shape[0]:
             return x.new_empty((*x.shape[:-1], weight.shape[0]), dtype=torch.float32)
-        out = bf16_fixed_mm(x.reshape(-1, x.shape[-1]).bfloat16(), compute)
+        from .xvendor_dispatch import get_xv, is_xvendor_mode
+
+        if is_xvendor_mode():
+            out = get_xv().bf16_linear_exact(
+                flat.bfloat16().contiguous(), compute.contiguous(), True
+            )
+            return out.reshape(*x.shape[:-1], weight.shape[0])
+        from vllm.model_executor.kernels.linear.cute_dsl.batch_invariant import bf16_fixed_mm
+
+        out = bf16_fixed_mm(flat.bfloat16(), compute)
         return out.reshape(*x.shape[:-1], weight.shape[0])
 
     @staticmethod

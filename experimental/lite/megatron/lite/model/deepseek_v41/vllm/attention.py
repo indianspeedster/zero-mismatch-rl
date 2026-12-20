@@ -25,14 +25,38 @@ def _rotate(x, positions, cache, inverse=False):
 class _QueryInputs(torch.autograd.Function):
     @staticmethod
     def forward(ctx, raw, qw, kw, eps):
-        from vllm.model_executor.kernels.batch_invariant import rms_norm_cuda
-        from vllm.models.deepseek_v41.common.ops.query_quant import fused_q_kv_rmsnorm_quant
-
         q, kv = raw.split((qw.numel(), kw.numel()), -1)
-        qa, native_kv = fused_q_kv_rmsnorm_quant(q, kv, qw.bfloat16(), kw.bfloat16(), eps)
-        qr = rms_norm_cuda(q.contiguous(), qw.bfloat16(), eps)
         ctx.save_for_backward(q, kv, qw, kw)
         ctx.eps = eps
+        from .xvendor_dispatch import get_xv, is_xarch_mode, is_xvendor_mode
+
+        if is_xvendor_mode():
+            xv = get_xv()
+            qr = xv.rmsnorm_exact(q.bfloat16().contiguous(), qw.bfloat16().contiguous(), float(eps))
+            native_kv = xv.rmsnorm_exact(
+                kv.bfloat16().contiguous(), kw.bfloat16().contiguous(), float(eps)
+            )
+            empty_c = torch.empty((0,), dtype=torch.float8_e4m3fn, device=raw.device)
+            empty_s = torch.empty((0,), dtype=torch.uint8, device=raw.device)
+            ctx.mark_non_differentiable(empty_c, empty_s)
+            return qr.to(raw.dtype), native_kv.to(raw.dtype), empty_c, empty_s
+
+        from vllm.model_executor.kernels.batch_invariant import rms_norm_cuda
+
+        if is_xarch_mode():
+            from vllm.model_executor.kernels.batch_invariant import rms_norm_xarch
+            from vllm.model_executor.layers.quantization.utils.mxfp8_utils import mxfp8_e4m3_quantize
+
+            qr = rms_norm_xarch(q.contiguous(), qw.bfloat16(), eps)
+            native_kv = rms_norm_xarch(kv.contiguous(), kw.bfloat16(), eps)
+            codes, scales = mxfp8_e4m3_quantize(qr, is_sf_swizzled_layout=False)
+            ctx.mark_non_differentiable(codes, scales)
+            return qr, native_kv, codes, scales
+
+        from vllm.models.deepseek_v41.common.ops.query_quant import fused_q_kv_rmsnorm_quant
+
+        qa, native_kv = fused_q_kv_rmsnorm_quant(q, kv, qw.bfloat16(), kw.bfloat16(), eps)
+        qr = rms_norm_cuda(q.contiguous(), qw.bfloat16(), eps)
         ctx.mark_non_differentiable(qa.data, qa.scale)
         return qr, native_kv, qa.data, qa.scale
 
@@ -56,22 +80,50 @@ class _QueryInputs(torch.autograd.Function):
 class _SWAInsert(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, kv, positions, cache, eps):
+        from .xvendor_dispatch import get_xv, is_xvendor_mode
+
+        rec_bytes = 584 if is_xvendor_mode() else 528
         ctx.empty = q.shape[0] == 0
         if ctx.empty:
             if kv.shape[0] != 0:
                 raise ValueError('Empty SWA queries require empty KV rows')
-            records = torch.empty((0, 64, 528), dtype=torch.uint8, device=q.device)
+            records = torch.empty((0, 64, rec_bytes), dtype=torch.uint8, device=q.device)
             ctx.mark_non_differentiable(records)
             return q.clone(), kv.clone(), records
-        from vllm.models.deepseek_v41.common.ops.cache_utils import dequantize_and_gather_k_cache
 
         rows, heads, dim = q.shape
         block = 64
         pages = (rows + block - 1) // block
-        table = torch.arange(pages, dtype=torch.int32, device=q.device)[None]
         slots = torch.arange(rows, dtype=torch.int64, device=q.device)
-        packed = torch.zeros((pages, block, 528), dtype=torch.uint8, device=q.device)
         padded = 64 if heads <= 64 else 128
+
+        if is_xvendor_mode():
+            from .xvendor_dispatch import xv_unpack_v4_584b_pages_to_rows
+
+            xv = get_xv()
+            rotated = xv.q_rope_pad_exact(
+                q.bfloat16().contiguous(), positions.to(torch.int64).contiguous(), cache, padded
+            )
+            packed_pages = torch.zeros((pages, block, 584), dtype=torch.uint8, device=q.device)
+            xv.kv_rope_insert_v4_exact(
+                kv.bfloat16().contiguous(),
+                positions.to(torch.int64).contiguous(),
+                slots,
+                cache,
+                packed_pages,
+                1,
+                block,
+            )
+            packed = xv_unpack_v4_584b_pages_to_rows(packed_pages, rows)
+            decoded = _rotate(kv, positions, cache).to(kv.dtype)
+            ctx.save_for_backward(positions, cache)
+            ctx.mark_non_differentiable(packed)
+            return rotated[:, :heads].to(q.dtype), decoded, packed
+
+        from vllm.models.deepseek_v41.common.ops.cache_utils import dequantize_and_gather_k_cache
+
+        table = torch.arange(pages, dtype=torch.int32, device=q.device)[None]
+        packed = torch.zeros((pages, block, 528), dtype=torch.uint8, device=q.device)
         rotated = torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
             q.contiguous(),
             kv.contiguous(),
@@ -125,15 +177,30 @@ class _Sparse(torch.autograd.Function):
         query = torch.nn.functional.pad(q, (0, 0, 0, padded - heads)).contiguous()
         bias = torch.nn.functional.pad(sink.float(), (0, padded - heads), value=-torch.inf)
         output = torch.empty_like(query)
-        flash_mla_sparse_fwd(
-            q=query,
-            kv=kv[:, None].contiguous(),
-            indices=indices[:, None],
-            sm_scale=scale,
-            attn_sink=bias,
-            topk_length=lengths,
-            out=output,
-        )
+        from .xvendor_dispatch import is_xarch_mode
+
+        if is_xarch_mode():
+            from vllm.model_executor.kernels.batch_invariant import sparse_mla_fwd_xarch
+
+            sparse_mla_fwd_xarch(
+                q=query,
+                kv=kv[:, None].contiguous(),
+                indices=indices[:, None],
+                sm_scale=scale,
+                attn_sink=bias,
+                topk_length=lengths,
+                out=output,
+            )
+        else:
+            flash_mla_sparse_fwd(
+                q=query,
+                kv=kv[:, None].contiguous(),
+                indices=indices[:, None],
+                sm_scale=scale,
+                attn_sink=bias,
+                topk_length=lengths,
+                out=output,
+            )
         ctx.save_for_backward(q, kv, sink, indices)
         ctx.scale = scale
         return output[:, :heads]
@@ -145,20 +212,36 @@ class _Sparse(torch.autograd.Function):
             return _sparse_gradients(
                 ctx, torch.zeros_like(q), torch.zeros_like(kv), torch.zeros_like(sink)
             )
-        if not q.is_cuda or q.shape[-1] != 512:
-            # CPU/small-width common-activation reference; production accepts D512.
-            with torch.enable_grad():
-                query = q.detach().float().requires_grad_()
-                values = kv.detach().float().requires_grad_()
-                bias = sink.detach().float().requires_grad_()
-                gathered = values[indices.clamp_min(0).long()]
-                logits = (query @ gathered.transpose(-1, -2)) * ctx.scale
-                logits = logits.masked_fill((indices < 0)[:, None], -torch.inf)
-                logits = torch.cat((logits, bias[None, :, None].expand(q.shape[0], -1, 1)), -1)
-                out = logits.softmax(-1)[..., :-1] @ gathered
-                grads = torch.autograd.grad(out, (query, values, bias), grad.float())
+        from .xvendor_dispatch import has_csa_bwd, is_xarch_mode, is_xvendor_mode
+
+        if not q.is_cuda or q.shape[-1] != 512 or not has_csa_bwd() or is_xarch_mode() or is_xvendor_mode():
+            # Chunked FP32 sparse-attention adjoint (CPU / non-cuDNN-DSA fallback).
+            dq_out = torch.zeros_like(q, dtype=torch.float32)
+            dkv_out = torch.zeros_like(kv, dtype=torch.float32)
+            dsink_out = torch.zeros_like(sink, dtype=torch.float32)
+            chunk = 64
+            for lo in range(0, q.shape[0], chunk):
+                hi = min(lo + chunk, q.shape[0])
+                idx_c = indices[lo:hi]
+                with torch.enable_grad():
+                    query = q[lo:hi].detach().float().requires_grad_()
+                    values = kv.detach().float().requires_grad_()
+                    bias = sink.detach().float().requires_grad_()
+                    gathered = values[idx_c.clamp_min(0).long()]
+                    logits = (query @ gathered.transpose(-1, -2)) * ctx.scale
+                    logits = logits.masked_fill((idx_c < 0)[:, None], -torch.inf)
+                    logits = torch.cat(
+                        (logits, bias[None, :, None].expand(hi - lo, -1, 1)), -1
+                    )
+                    out = logits.softmax(-1)[..., :-1] @ gathered
+                    g_q, g_kv, g_s = torch.autograd.grad(
+                        out, (query, values, bias), grad[lo:hi].float()
+                    )
+                dq_out[lo:hi] = g_q
+                dkv_out.add_(g_kv)
+                dsink_out.add_(g_s)
             return _sparse_gradients(
-                ctx, *(value.to(source.dtype) for value, source in zip(grads, (q, kv, sink)))
+                ctx, dq_out.to(q.dtype), dkv_out.to(kv.dtype), dsink_out.to(sink.dtype)
             )
         # Replay exact FlashMLA statistics for the whole-query cuDNN adjoint.
         from vllm.v1.attention.ops.flashmla import flash_mla_sparse_fwd
@@ -259,18 +342,6 @@ class _FP8OutputProjection(torch.autograd.Function):
     def forward(ctx, x, weight, positions, cache, groups):
         if not x.is_cuda or not weight.is_cuda:
             raise RuntimeError("Deployment FP8 wo_a requires CUDA")
-        from types import SimpleNamespace
-
-        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
-            deepgemm_post_process_fp8_weight_block,
-        )
-        from vllm.models.deepseek_v4.common.ops.fused_inv_rope_fp8_quant import (
-            fused_inv_rope_fp8_quant,
-        )
-        from vllm.models.deepseek_v4.nvidia.ops.o_proj import _compile_einsum_configs
-        from vllm.utils.deep_gemm import fp8_einsum
-
-        from megatron.lite.model.deepseek_v41.lite.export import to_release
 
         heads, dim = x.shape[-2:]
         inner = heads * dim // groups
@@ -278,6 +349,7 @@ class _FP8OutputProjection(torch.autograd.Function):
         ctx.shape, ctx.weight_shape, ctx.weight_dtype = (x.shape, weight.shape, weight.dtype)
         ctx.like = weight
         if x.shape[0] == 0:
+            ctx.compact, ctx.xv_compact, ctx.input_dtype = False, False, x.dtype
             ctx.save_for_backward(
                 x.new_empty((0, groups, inner)),
                 weight.reshape(groups, rank, inner),
@@ -285,6 +357,93 @@ class _FP8OutputProjection(torch.autograd.Function):
                 cache,
             )
             return x.new_empty((0, groups, rank))
+
+        from .weights import encoded as cache_encoded
+        from .xvendor_dispatch import (
+            canonical_fp8_block,
+            get_xv,
+            is_xarch_mode,
+            is_xvendor_mode,
+            xv_grouped_wo_a_forward,
+        )
+
+        if is_xvendor_mode():
+            w_flat = weight.reshape(groups * rank, inner)
+            codes, descale = cache_encoded(
+                (weight,), 'xv_wo_a_fp8', lambda: canonical_fp8_block(w_flat)
+            )
+            result = xv_grouped_wo_a_forward(
+                x, codes, descale, positions, cache, heads, groups
+            ).to(x.dtype)
+            xv = get_xv()
+            padded_heads = 64 if heads <= 64 else 128
+            x_pad = (
+                torch.nn.functional.pad(x.bfloat16(), (0, 0, 0, padded_heads - heads)).contiguous()
+                if x.shape[1] < padded_heads
+                else x.bfloat16().contiguous()
+            )
+            o_grp = xv.inv_rope_grouped_bf16_exact(
+                x_pad, positions.to(torch.int64).contiguous(), cache, int(heads), int(groups)
+            )
+            ctx.compact, ctx.xv_compact, ctx.input_dtype = False, True, x.dtype
+            ctx.save_for_backward(o_grp, codes, descale, positions, cache)
+            return result
+
+        from vllm.models.deepseek_v4.common.ops.fused_inv_rope_fp8_quant import (
+            fused_inv_rope_fp8_quant,
+        )
+
+        if is_xarch_mode():
+            from vllm.model_executor.kernels.batch_invariant import block32_scaled_mm
+
+            encoded, scale = fused_inv_rope_fp8_quant(
+                x,
+                positions,
+                cache,
+                n_groups=groups,
+                heads_per_group=heads // groups,
+                nope_dim=dim - cache.shape[-1],
+                rope_dim=cache.shape[-1],
+                quant_group_size=32,
+                tma_aligned_scales=False,
+                quantize=True,
+            )
+            rows = x.shape[0]
+            a_scale_u8 = (
+                scale.contiguous()
+                .view(torch.uint8)
+                .reshape(rows, groups, -1)[..., : inner // 32]
+                .contiguous()
+            )
+            w_flat = weight.reshape(groups * rank, inner)
+            codes, descale = cache_encoded(
+                (weight,), 'xarch_wo_a_fp8', lambda: canonical_fp8_block(w_flat)
+            )
+            w_grp = codes.reshape(groups, rank, inner).contiguous()
+            ws_grp = descale.view(torch.uint8).reshape(groups, -1, inner // 32).contiguous()
+            result = block32_scaled_mm(
+                encoded.contiguous(),
+                a_scale_u8,
+                w_grp,
+                ws_grp,
+                x.dtype,
+                grouped=True,
+                weight_scale_group_rows=32,
+            )
+            ctx.compact, ctx.xv_compact, ctx.input_dtype = True, False, x.dtype
+            ctx.save_for_backward(encoded, scale, codes, descale, positions, cache)
+            return result
+
+        from types import SimpleNamespace
+
+        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+            deepgemm_post_process_fp8_weight_block,
+        )
+        from vllm.models.deepseek_v4.nvidia.ops.o_proj import _compile_einsum_configs
+        from vllm.utils.deep_gemm import fp8_einsum
+
+        from megatron.lite.model.deepseek_v41.lite.export import to_release
+
         encoded, scale = fused_inv_rope_fp8_quant(
             x,
             positions,
@@ -330,7 +489,19 @@ class _FP8OutputProjection(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        if getattr(ctx, 'compact', False):
+        if getattr(ctx, 'xv_compact', False):
+            from megatron.lite.primitive.quantization.block_fp8 import dequantize_block_fp8
+
+            o_grp, codes, sf, positions, cache = ctx.saved_tensors
+            groups, rank = grad.shape[-2:]
+            inner = codes.shape[-1]
+            activation = o_grp.transpose(0, 1).to(ctx.input_dtype)
+            weight = (
+                dequantize_block_fp8(codes, sf, (32, 32))
+                .reshape(groups, rank, inner)
+                .to(ctx.input_dtype)
+            )
+        elif getattr(ctx, 'compact', False):
             from megatron.lite.primitive.quantization.block_fp8 import dequantize_block_fp8
 
             encoded, scale, codes, sf, positions, cache = ctx.saved_tensors
@@ -383,15 +554,24 @@ def _projections(attention, x, row_perm=None):
     raw = linear(
         x, (attention.linear_q_down_proj.weight, attention.linear_kv_proj.weight), fp8=True
     )
-    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
-
     qr, kv, codes, scales = _QueryInputs.apply(
         raw,
         attention.q_layernorm.weight,
         attention.kv_layernorm.weight,
         attention.config.layernorm_epsilon,
     )
+    from .xvendor_dispatch import is_xarch_mode, is_xvendor_mode
+
+    if is_xvendor_mode():
+        q = linear(
+            qr, (attention.linear_q_up_proj.weight,), fp8=True, activation=None, row_perm=row_perm
+        ).bfloat16()
+        q = q.reshape(-1, attention.num_attention_heads_per_partition, attention.q_head_dim)
+        return raw, qr, kv, q, None, None
+
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+
     qa = QuantizedActivation(codes, scales, qr.dtype, qr.shape, kMxfp8Dynamic)
     q = linear(
         qr, (attention.linear_q_up_proj.weight,), fp8=True, activation=qa, row_perm=row_perm
@@ -399,7 +579,8 @@ def _projections(attention, x, row_perm=None):
     q = q.reshape(-1, attention.num_attention_heads_per_partition, attention.q_head_dim)
     from .linear import _row_scales
 
-    return raw, qr, kv, q, qa, _row_scales(qa.scale, *qr.shape)
+    row_sc = scales if is_xarch_mode() else _row_scales(qa.scale, *qr.shape)
+    return raw, qr, kv, q, qa, row_sc
 
 
 class _PagedSparse(_Sparse):
@@ -424,6 +605,12 @@ def inference_path():
     ``paged`` (vllm#62365: every causal row on FlashMLA's unsplit sparse decode kernel
     over the quantized caches) or ``gather`` (dequantize-and-gather, then the sparse
     prefill kernel)."""
+    from .xvendor_dispatch import is_xarch_mode, is_xvendor_mode
+
+    if is_xvendor_mode():
+        return 'paged'
+    if is_xarch_mode():
+        return 'gather'
     from vllm.model_executor.kernels import batch_invariant
 
     return 'paged' if hasattr(batch_invariant, 'sparse_paged_indices') else 'gather'
@@ -476,14 +663,37 @@ def _paged_plan(layout, ratio, device):
 def _paged_attention(q, swa_records, comp_records, topk, ratio, sink, scale, layout, window):
     """vllm#62365's BI attention (``DeepseekV4FlashMLAAttention._forward_bi``):
     ``sparse_paged_indices`` and the unsplit ``flash_mla_with_kvcache`` on the
-    quantized caches. The records are the ones written above, moved to block-aligned
-    per-document pages (the kernels read records by slot, so moving them keeps bits)."""
-    from vllm.model_executor.kernels.batch_invariant import sparse_paged_indices
-    from vllm.v1.attention.ops.flashmla import FlashMLASchedMeta, flash_mla_with_kvcache
+    quantized caches. Under VLLM_XVENDOR_BI=1 dispatches directly to the exact
+    584B V4 V2.5 ``sparse_mla_swa_v4_exact`` kernel; under VLLM_BI_CROSS_ARCH=1
+    dispatches to ``sparse_mla_fwd_xarch``."""
+    from .xvendor_dispatch import is_xarch_mode, is_xvendor_mode, xv_paged_sparse_mla_attend
 
     rows, heads = q.shape[:2]
     device = q.device
     plan = _paged_plan(layout, ratio, device)
+    padded = 64 if heads <= 64 else 128
+
+    if is_xvendor_mode():
+        from .xvendor_dispatch import xv_scatter_v4_584b_rows_to_pages
+
+        swa_584 = torch.zeros((plan.swa_blocks, 64, 584), dtype=torch.uint8, device=device)
+        xv_scatter_v4_584b_rows_to_pages(
+            swa_584, plan.swa_slots, swa_records.view(-1, 584)[: layout.total]
+        )
+        comp_584 = None
+        if ratio:
+            comp_584 = torch.zeros((plan.comp_blocks, 64, 584), dtype=torch.uint8, device=device)
+            xv_scatter_v4_584b_rows_to_pages(
+                comp_584, plan.comp_slots, comp_records.view(-1, 584)[: plan.comp_rows]
+            )
+        query = torch.nn.functional.pad(q, (0, 0, 0, padded - heads)).contiguous()
+        return xv_paged_sparse_mla_attend(
+            query, swa_584, comp_584, topk, ratio, sink, scale, layout, plan, heads, window
+        ).to(q.dtype)
+
+    from vllm.model_executor.kernels.batch_invariant import sparse_paged_indices
+    from vllm.v1.attention.ops.flashmla import FlashMLASchedMeta, flash_mla_with_kvcache
+
     swa = torch.zeros((plan.swa_blocks, 64, 528), dtype=torch.uint8, device=device)
     swa.view(-1, 528)[plan.swa_slots] = swa_records.view(-1, 528)[: layout.total]
     extra = None
@@ -515,9 +725,24 @@ def _paged_attention(q, swa_records, comp_records, topk, ratio, sink, scale, lay
         indices[:, window:] if ratio else None,
         extra_lens if ratio else None,
     )
-    padded = 64 if heads <= 64 else 128
     query = torch.nn.functional.pad(q, (0, 0, 0, padded - heads)).contiguous()
     bias = torch.nn.functional.pad(sink.float(), (0, padded - heads), value=-torch.inf)
+    if is_xarch_mode():
+        from vllm.model_executor.kernels.batch_invariant import sparse_mla_fwd_xarch
+
+        out = sparse_mla_fwd_xarch(
+            q=query,
+            swa_k_cache=swa,
+            swa_indices=indices[:, :window],
+            swa_lens=swa_lens,
+            extra_k_cache=extra if ratio else None,
+            extra_indices=indices[:, window:] if ratio else None,
+            extra_lens=extra_lens if ratio else None,
+            sm_scale=scale,
+            attn_sink=bias,
+        )
+        return out[:, :heads]
+
     out = torch.empty_like(query)
     for start in range(0, rows, 65535):  # one CTA per row along grid.y
         end = min(start + 65535, rows)
@@ -654,7 +879,10 @@ def swa_forward(
 
     kv = gather_rows(kv, layout.cp_group)
     if inference_path() == 'paged':
-        swa_records = gather_rows(swa_records.view(-1, 528)[:rows], layout.cp_group)
+        from .xvendor_dispatch import is_xvendor_mode
+
+        rec_bytes = 584 if is_xvendor_mode() else 528
+        swa_records = gather_rows(swa_records.view(-1, rec_bytes)[:rows], layout.cp_group)
     ratio, width, total, comp_records = 0, 0, 0, None
     topk = torch.empty((rows, 0), device=x.device, dtype=torch.int32)
     if source is not None:
@@ -936,31 +1164,38 @@ class SWAAttention(DS41SelfAttention):
         if packed_seq_params is None or packed_seq_params.qkv_format != 'thd':
             raise ValueError('Deployment SWA requires native packed THD metadata')
         if not hasattr(self, '_deployment_rope'):
-            from types import SimpleNamespace
+            from .xvendor_dispatch import build_exact_dsv4_cos_sin_cache_mlite, is_xvendor_mode
 
-            from vllm.config import VllmConfig, set_current_vllm_config
-            from vllm.models.deepseek_v41.common.rope import build_deepseek_v4_rope
+            if is_xvendor_mode():
+                self._deployment_rope = build_exact_dsv4_cos_sin_cache_mlite(
+                    self.release, self._dsv4_compress_ratio, hidden_states.device
+                )
+            else:
+                from types import SimpleNamespace
 
-            r = self.release
-            hf = SimpleNamespace(
-                rope_theta=r.rope_theta,
-                compress_rope_theta=r.compress_rope_theta,
-                rope_parameters={
-                    'rope_type': 'yarn',
-                    'factor': r.rotary_scaling_factor,
-                    'original_max_position_embeddings': r.original_max_position_embeddings,
-                    'beta_fast': r.beta_fast,
-                    'beta_slow': r.beta_slow,
-                },
-            )
-            with set_current_vllm_config(VllmConfig()), torch.device(hidden_states.device):
-                self._deployment_rope = build_deepseek_v4_rope(
-                    hf,
-                    head_dim=r.head_dim,
-                    rope_head_dim=r.qk_rope_head_dim,
-                    max_position_embeddings=r.max_position_embeddings,
-                    compress_ratio=self._dsv4_compress_ratio,
-                ).cos_sin_cache
+                from vllm.config import VllmConfig, set_current_vllm_config
+                from vllm.models.deepseek_v41.common.rope import build_deepseek_v4_rope
+
+                r = self.release
+                hf = SimpleNamespace(
+                    rope_theta=r.rope_theta,
+                    compress_rope_theta=r.compress_rope_theta,
+                    rope_parameters={
+                        'rope_type': 'yarn',
+                        'factor': r.rotary_scaling_factor,
+                        'original_max_position_embeddings': r.original_max_position_embeddings,
+                        'beta_fast': r.beta_fast,
+                        'beta_slow': r.beta_slow,
+                    },
+                )
+                with set_current_vllm_config(VllmConfig()), torch.device(hidden_states.device):
+                    self._deployment_rope = build_deepseek_v4_rope(
+                        hf,
+                        head_dim=r.head_dim,
+                        rope_head_dim=r.qk_rope_head_dim,
+                        max_position_embeddings=r.max_position_embeddings,
+                        compress_ratio=self._dsv4_compress_ratio,
+                    ).cos_sin_cache
         cu = packed_seq_params.cu_seqlens_q_padded
         if cu is None:
             cu = packed_seq_params.cu_seqlens_q

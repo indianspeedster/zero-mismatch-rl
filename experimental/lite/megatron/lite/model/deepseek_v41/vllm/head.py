@@ -4,9 +4,37 @@
 import torch
 
 
+class _ExactLogSoftmax(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, logits, mode):
+        x = logits.float().contiguous()
+        if mode == "xvendor":
+            from .xvendor_dispatch import get_xv
+
+            _, _, out = get_xv().log_softmax_topk_exact(x, 0, True)
+        else:
+            from vllm.model_executor.kernels.batch_invariant import softmax_xarch
+
+            out = softmax_xarch(x, log_mode=True)
+        ctx.save_for_backward(out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        (out,) = ctx.saved_tensors
+        g = grad.float()
+        return (g - g.sum(dim=-1, keepdim=True) * out.exp()).to(grad.dtype), None
+
+
 def log_softmax(logits):
     if not logits.is_cuda:
         return torch.log_softmax(logits.float(), -1)  # CPU derivative reference only.
+    from .xvendor_dispatch import is_xarch_mode, is_xvendor_mode
+
+    if is_xvendor_mode():
+        return _ExactLogSoftmax.apply(logits, "xvendor")
+    if is_xarch_mode():
+        return _ExactLogSoftmax.apply(logits, "xarch")
     from vllm.model_executor.kernels.batch_invariant import native_log_softmax
 
     return native_log_softmax(logits.float(), -1)
