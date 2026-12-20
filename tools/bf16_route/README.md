@@ -72,3 +72,16 @@ Measured (8 GPUs, `vllm bench serve` 1024 in / 256 out, 512 prompts,
 concurrency 64): output tokens/s MI300X 678 (INT8 route 430, dense only 602),
 MI350X 1,081 (INT8 route 622, dense only 669); 0 of 180,496 tokens differ
 between the chips, and shuffle, alone and replay give 0 differences on each.
+
+## Not tested yet
+
+- The packaged `overlay/sitecustomize.py` has only run on the CPU
+  (`tests/test_sitecustomize.sh`). The full-model result above came from a
+  version with one more switch (for a separate HIP library that is not part of
+  this tree); the dense and expert switch logic is the same.
+- Reloading RL weights with the BF16 routes on has not been run on the full
+  model. The 3-step RL run used the INT8 route on both sides; the reload hooks
+  here are covered only by the one-GPU refresh contract (experts) and a CPU test
+  (dense).
+- The MI350X INT8 route figure (622 tokens/s) was measured with the default
+  memory limit, not `--gpu-memory-utilization 0.80`.
