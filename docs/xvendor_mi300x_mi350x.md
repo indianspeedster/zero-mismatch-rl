@@ -52,8 +52,14 @@ start (`VLLM_XVENDOR_SPARSE_DELTA_DIR`). Tests: `tools/zm_rollout/tests`
   writes `contracts.json`; `compare.py` compares it by name with the digests in
   `recorded/` (those digests come from **Ao Shen's runs** on MI350X and H200).
 - Full model, step 0: `preflight.py` (hooks present, V2 model runner),
-  `full_parity.py` (collect free generations, then teacher-forced replay on the
-  other chip, compare ids, log-prob bits, text, top-20), `engram_fp8_check.py`.
+  `engram_fp8_check.py`, and `full_parity.py`: record greedy trajectories on
+  one chip (prompt, prompt ids, generated ids and the FP32 log-prob bits, as the
+  RL driver's step-0 recorder writes them), then on the other chip
+  `full_parity.py collect --recorded REFERENCE.json --out RUN.json` (free
+  generation plus teacher-forced replay of the reference tokens) and
+  `full_parity.py compare RUN.json REFERENCE.json` (ids, log-prob bits, text,
+  top-20). Any path is accepted. **No reference trajectory file is shipped**;
+  only the contract digests above are in `recorded/`.
 
 ## Results
 
