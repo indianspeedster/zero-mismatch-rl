@@ -1,4 +1,4 @@
-"""Trainer side of the BF16 dense route (VLLM_XVENDOR_DENSE=bf16; off by default). zm-trainer, 2026-12-19.
+"""Trainer side of the BF16 dense route (VLLM_XVENDOR_DENSE=bf16; off by default).
 
 Where the trainer computes the rollout overlay's dense modules (READ, #257 @5f14c7ef6 + mlite_xvendor.patch):
 every one reaches ONE of two dsv41_xvendor_C ops, which is why this patches those two ops and nothing else:

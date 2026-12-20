@@ -5,14 +5,14 @@ What is still the original (verbatim functions): make_streamed_checkpoint_fn, mo
 streamed_forward, build_psp, the model build and weight load. `diff -u orig/run_mlite_full552b_rl.py run_zm_rl.py`
 shows the rest.
 
-Changes (numbers refer to ../CUDA_REACH.md and ../SMALL_PROOF.md):
+Changes from run_mlite_full552b_rl.py:
   A1. Hadamard guard bypassed (B1), TE report (B2), mm/bmm out_dtype probe + fallback (B3), RoPE tables from verified files
-      (decision 3)                                          -> zm_rl_lib.install_amd_patches
+                                                            -> zm_rl_lib.install_amd_patches
   A2. real AdamW: FP32 master + m + v for the trainable set; dense states sharded over ranks; global-norm clip; the update runs
       AFTER the backward (gradients accumulate over micro-batches), not inside the backward hook
                                                             -> zm_rl_lib.ZmAdamW
   A3. trainable set = dense + routed experts of the last K layers (--last-k-experts, 0 = dense only); head frozen by default
-      (decision 4: also turns on the chunked head replay); embed switchable                  -> zm_rl_lib.select_trainable
+      (this also turns on the chunked head replay); embed switchable                  -> zm_rl_lib.select_trainable
   A4. GRPO/PPO loss from given advantages and rollout log-probs, normalised by the GLOBAL token count (the loss was a plain NLL)
   A5. distinct sequences per rank (longest-first balance), micro-batches, dummy sequence for empty ranks; sequences capped at 8K
   A6. delta chain: every export is relative to the previous export (the original always diffed against the release)
@@ -423,14 +423,14 @@ def main():
     ap.add_argument("--clip-ratio-low", type=float, default=0.2)
     ap.add_argument("--clip-ratio-high", type=float, default=0.28)
     ap.add_argument("--last-k-experts", type=int, default=2, help="routed experts of the last K layers are trained; 0 = dense only")
-    ap.add_argument("--train-head", action="store_true", help="default: head frozen (decision 4)")
+    ap.add_argument("--train-head", action="store_true", help="default: head frozen")
     ap.add_argument("--freeze-embed", action="store_true")
     ap.add_argument("--max-tokens-per-microbatch", type=int, default=8192)
     ap.add_argument("--seq-cap", type=int, default=Z.SEQ_CAP_TOKENS)
     ap.add_argument("--gpu-resident-layers", type=int, default=40)
     ap.add_argument("--low-host-mem", action="store_true",
                     help="blocks are not copied to the host at build; ranks load the release one after another, each moving its "
-                         "model to the GPU and freeing the host copy before the next starts (needs --gpu-resident-layers 40). See RAM.md")
+                         "model to the GPU and freeing the host copy before the next starts (needs --gpu-resident-layers 40)")
     ap.add_argument("--delta-compression", choices=["zstd", "zlib", "auto", "none"], default="zstd")
     ap.add_argument("--skip-export", action="store_true")
     ap.add_argument("--continue-on-mismatch", action="store_true", help="debug only: do NOT stop on a bit difference")
