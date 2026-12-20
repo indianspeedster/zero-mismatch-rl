@@ -254,15 +254,38 @@ def _exchange(fields, sends, receives, group, spare=0):
 
 def _decoded_experts(fc1, fc2):
     """All local experts' MXFP4 masters decoded, BF16 ``[L, N, K]`` (exact), from the
-    forward's encoding."""
+    forward's encoding (chunked to avoid multi-GiB FP32 transient peaks)."""
     from megatron.lite.primitive.quantization.mxfp4 import dequantize_mxfp4
 
-    return [dequantize_mxfp4(*codes).bfloat16() for codes in experts.expert_codes(fc1, fc2)]
+    out = []
+    for packed_c, packed_s in experts.expert_codes(fc1, fc2):
+        E = int(packed_c.shape[0])
+        parts = []
+        step = 8
+        for lo in range(0, E, step):
+            hi = min(lo + step, E)
+            parts.append(dequantize_mxfp4(packed_c[lo:hi], packed_s[lo:hi]).bfloat16())
+        out.append(torch.cat(parts, dim=0))
+    return out
 
 
 def _grouped(weights, rows, splits, layout, columns):
     """Lite's TE grouped GEMM over every local expert in one call: ``layout`` "TN" is
     ``rows @ W.T`` (forward), "NN" is ``rows @ W`` (dgrad); BF16 output."""
+    from .xvendor_dispatch import has_te
+
+    if not has_te():
+        if rows.shape[0] == 0:
+            return rows.new_empty((0, columns))
+        parts = rows.bfloat16().split(splits)
+        outs = []
+        for w, r in zip(weights, parts):
+            if r.shape[0] == 0:
+                continue
+            wb = w.bfloat16()
+            outs.append((r @ wb.T) if layout == "TN" else (r @ wb))
+        return torch.cat(outs, dim=0).to(rows.dtype) if outs else rows.new_empty((0, columns))
+
     from transformer_engine.pytorch.cpp_extensions import general_grouped_gemm
 
     out = rows.new_empty((rows.shape[0], columns))
@@ -284,9 +307,8 @@ def _grouped_wgrad(inputs, grads, splits, params):
     """Lite's fused grouped wgrad: each expert's ``grad.T @ input`` accumulates in FP32
     straight into its owner's ``main_grad`` (TE ``accumulate``); returns the autograd
     placeholders, or the FP32 dW in the owner dtype without DDP."""
-    from transformer_engine.pytorch.cpp_extensions import general_grouped_gemm
-
-    from .linear import accumulate_wgrad
+    from .linear import accumulate_wgrad, tc_mm
+    from .xvendor_dispatch import has_te
 
     fused = all(
         getattr(p, 'main_grad', None) is not None and p.main_grad.dtype == torch.float32
@@ -297,17 +319,24 @@ def _grouped_wgrad(inputs, grads, splits, params):
     else:
         out = [torch.zeros(p.shape, dtype=torch.float32, device=inputs.device) for p in params]
     if inputs.shape[0]:
-        general_grouped_gemm(
-            list(inputs.split(splits)),
-            list(grads.split(splits)),
-            out,
-            [None] * len(splits),
-            torch.float32,
-            layout="NT",
-            m_splits=splits,
-            grad=True,
-            accumulate=True,
-        )
+        if not has_te():
+            for a, g, o in zip(inputs.split(splits), grads.split(splits), out):
+                if a.shape[0]:
+                    o.add_(tc_mm(g.T, a, torch.float32))
+        else:
+            from transformer_engine.pytorch.cpp_extensions import general_grouped_gemm
+
+            general_grouped_gemm(
+                list(inputs.split(splits)),
+                list(grads.split(splits)),
+                out,
+                [None] * len(splits),
+                torch.float32,
+                layout="NT",
+                m_splits=splits,
+                grad=True,
+                accumulate=True,
+            )
     if fused:
         return [accumulate_wgrad((p,), None, p) for p in params]
     return [o.to(p.dtype) for p, o in zip(params, out)]
@@ -384,11 +413,24 @@ def _routed_grads(codes, scale, grad, weights, ids, fc1, fc2, limit, group, over
 
 
 class _FusedMoE(torch.autograd.Function):
-    """Inference ``fp8_fp4_mega_moe`` forward; owned decoded-operand backward over the
-    routed rows (:func:`_routed_grads`), expert dW straight into ``main_grad``."""
+    """Inference ``fp8_fp4_mega_moe`` (or cross-vendor/cross-arch exact MoE) forward;
+    owned decoded-operand backward over the routed rows (:func:`_routed_grads`),
+    expert dW straight into ``main_grad``."""
 
     @staticmethod
     def forward(ctx, x, scores, indices, options, *masters):
+        mode = options[0] if isinstance(options[0], str) else "megamoe"
+        if mode in ("xvendor", "xarch"):
+            _, group, limit, packed = options
+            ctx.options = group, limit
+            ctx.save_for_backward(x, scores, indices, *masters)
+            (w13_c, w13_s), (w2_c, w2_s), (s1_c, s1_s), (s2_c, s2_s) = packed
+            from .xvendor_dispatch import xarch_moe_forward_exact, xv_moe_forward_exact
+
+            fn = xv_moe_forward_exact if mode == "xvendor" else xarch_moe_forward_exact
+            return fn(
+                x, scores, indices, w13_c, w13_s, w2_c, w2_s, s1_c, s1_s, s2_c, s2_s, limit, group
+            ).to(x.dtype)
         group, limit, buffer, packed = options
         ctx.options = group, limit
         ctx.save_for_backward(x, scores, indices, *masters)
@@ -458,29 +500,58 @@ class MegaMoE(MoELayer):
                 self.shared_experts.linear_fc1.weight,
                 self.shared_experts.linear_fc2.weight,
             )
-            packed = experts.kernel_weights(fc1, fc2, *masters[-2:])
-            capacity = 8192
-            buffer = experts.symm_buffer(
-                group,
-                len(fc1) * group.size(),
-                capacity,
-                indices.shape[1],
-                x.shape[1],
-                fc1[0].shape[0] // 2,
+            from .weights import encoded as cache_encoded
+            from .xvendor_dispatch import (
+                canonical_expert_mxfp4_batch,
+                canonical_fp8_block,
+                is_xarch_mode,
+                is_xvendor_mode,
             )
-            chunks = torch.tensor(max(1, (x.shape[0] + capacity - 1) // capacity), device=x.device)
-            torch.distributed.all_reduce(chunks, torch.distributed.ReduceOp.MAX, group=group)
-            outputs = []
-            for chunk in range(int(chunks)):
-                rows = slice(chunk * capacity, (chunk + 1) * capacity)
-                outputs.append(
-                    _FusedMoE.apply(
-                        x[rows],
-                        weights[rows],
-                        indices[rows],
-                        (group, limit, buffer, packed),
-                        *masters,
+
+            if is_xvendor_mode() or is_xarch_mode():
+                mode = "xvendor" if is_xvendor_mode() else "xarch"
+                s1_w, s2_w = masters[-2], masters[-1]
+
+                def _pack_dual():
+                    w13_c, w13_s = canonical_expert_mxfp4_batch(fc1)
+                    w2_c, w2_s = canonical_expert_mxfp4_batch(fc2)
+                    s1_c, s1_s = canonical_fp8_block(s1_w)
+                    s2_c, s2_s = canonical_fp8_block(s2_w)
+                    return (
+                        (w13_c, w13_s),
+                        (w2_c, w2_s),
+                        (s1_c.view(torch.uint8), s1_s.view(torch.uint8)),
+                        (s2_c.view(torch.uint8), s2_s.view(torch.uint8)),
                     )
+
+                packed = cache_encoded(masters, f"{mode}_moe_packed", _pack_dual)
+                out = _FusedMoE.apply(x, weights, indices, (mode, group, limit, packed), *masters)
+            else:
+                packed = experts.kernel_weights(fc1, fc2, *masters[-2:])
+                capacity = 8192
+                buffer = experts.symm_buffer(
+                    group,
+                    len(fc1) * group.size(),
+                    capacity,
+                    indices.shape[1],
+                    x.shape[1],
+                    fc1[0].shape[0] // 2,
                 )
-            out = outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+                chunks = torch.tensor(
+                    max(1, (x.shape[0] + capacity - 1) // capacity), device=x.device
+                )
+                torch.distributed.all_reduce(chunks, torch.distributed.ReduceOp.MAX, group=group)
+                outputs = []
+                for chunk in range(int(chunks)):
+                    rows = slice(chunk * capacity, (chunk + 1) * capacity)
+                    outputs.append(
+                        _FusedMoE.apply(
+                            x[rows],
+                            weights[rows],
+                            indices[rows],
+                            (group, limit, buffer, packed),
+                            *masters,
+                        )
+                    )
+                out = outputs[0] if len(outputs) == 1 else torch.cat(outputs)
         return out.reshape_as(hidden_states), None

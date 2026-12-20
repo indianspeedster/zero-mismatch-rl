@@ -82,6 +82,32 @@ def pool_vjp(raw, weight, ratio, grad, eps, closers=None):
 class _Pool(torch.autograd.Function):
     @staticmethod
     def forward(ctx, raw, weight, ratio, eps, m):
+        ctx.save_for_backward(raw, weight, m.closers)
+        ctx.ratio, ctx.eps = ratio, eps
+        from .xvendor_dispatch import get_xv, is_xvendor_mode
+
+        if is_xvendor_mode():
+            xv = get_xv()
+            ring = (
+                raw.new_zeros((max(m.documents, 1), ratio, 1024), dtype=torch.float32)
+                if ratio == 2
+                else None
+            )
+            latent = torch.zeros((raw.shape[0], 512), dtype=torch.bfloat16, device=raw.device)
+            xv.compressor_pool_norm_exact(
+                raw.float().contiguous(),
+                m.positions.to(torch.int64).contiguous(),
+                ring,
+                (m.ring_slots if ratio == 2 else m.slots).to(torch.int64).contiguous(),
+                m.cu.to(torch.int32).contiguous() if ratio == 2 else None,
+                m.requests.to(torch.int32).contiguous() if ratio == 2 else None,
+                weight.bfloat16().contiguous(),
+                float(eps),
+                int(ratio),
+                latent,
+            )
+            return latent
+
         from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
             fused_save_compress_norm,
         )
@@ -100,8 +126,6 @@ class _Pool(torch.autograd.Function):
             ratio,
             latent,
         )
-        ctx.save_for_backward(raw, weight, m.closers)
-        ctx.ratio, ctx.eps = ratio, eps
         return latent
 
     @staticmethod
@@ -114,6 +138,33 @@ class _Pool(torch.autograd.Function):
 class _Record(torch.autograd.Function):
     @staticmethod
     def forward(ctx, latent, rope, ratio, m):
+        from .xvendor_dispatch import get_xv, is_xvendor_mode
+
+        ctx.save_for_backward(m.positions[m.closers] // ratio * ratio, rope, m.closers)
+        ctx.rows = latent.shape[0]
+        if is_xvendor_mode():
+            from .attention import _rotate
+            from .xvendor_dispatch import xv_unpack_v4_584b_pages_to_rows
+
+            xv = get_xv()
+            cache_pages = torch.zeros((m.table.numel(), 64, 584), dtype=torch.uint8, device=latent.device)
+            xv.kv_rope_insert_v4_exact(
+                latent.bfloat16().contiguous(),
+                m.positions.to(torch.int64).contiguous(),
+                m.slots.to(torch.int64).contiguous(),
+                rope,
+                cache_pages,
+                int(ratio),
+                64,
+            )
+            cache = xv_unpack_v4_584b_pages_to_rows(cache_pages, sum(m.counts))
+            # Decoded BF16 rows are consumed only by _Sparse.backward (STE/adjoint).
+            decoded = _rotate(
+                latent[m.closers], m.positions[m.closers] // ratio * ratio, rope
+            ).bfloat16()
+            ctx.mark_non_differentiable(cache)
+            return decoded, cache
+
         from vllm.models.deepseek_v41.common.ops import dequantize_and_gather_k_cache
         from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import rope_quant_insert
 
@@ -121,8 +172,6 @@ class _Record(torch.autograd.Function):
         rope_quant_insert(latent, m.positions, rope, cache, m.slots, ratio)
         decoded = latent.new_empty((1, sum(m.counts), 512))
         dequantize_and_gather_k_cache(decoded, cache, m.lengths, None, m.table, 64, 0)
-        ctx.save_for_backward(m.positions[m.closers] // ratio * ratio, rope, m.closers)
-        ctx.rows = latent.shape[0]
         ctx.mark_non_differentiable(cache)
         return decoded[0], cache
 
@@ -137,7 +186,52 @@ class _Record(torch.autograd.Function):
 
 
 def index_keys(latent, wk, norm, rope, ratio, eps, m):
+    from .xvendor_dispatch import get_xv, is_xvendor_mode
+
+    if is_xvendor_mode():
+        xv = get_xv()
+        # Page-aligned per-document 132B FP8 indexer cache matching vLLM xvendor_attention_forward
+        doc_blocks = [-(-c // 64) for c in m.counts]
+        doc_first = [sum(doc_blocks[:d]) for d in range(len(doc_blocks))]
+        total_blocks = max(sum(doc_blocks), 1)
+        bt = torch.zeros(
+            (len(doc_blocks), max(doc_blocks, default=1)), dtype=torch.int32, device=latent.device
+        )
+        for d, b in enumerate(doc_blocks):
+            bt[d, :b] = doc_first[d] + torch.arange(b, dtype=torch.int32, device=latent.device)
+        first_t = torch.tensor(doc_first, dtype=torch.int64, device=latent.device)
+        slots_paged = torch.where(
+            m.closing, first_t[m.requests.long()] * 64 + (m.positions // ratio), -1
+        )
+        k_cache = torch.zeros((total_blocks, 64, 132), dtype=torch.uint8, device=latent.device)
+        k_pre = xv.bf16_linear_exact(
+            latent.detach().bfloat16().contiguous(), wk.bfloat16().contiguous(), False
+        )
+        xv.indexer_k_norm_rope_store_exact(
+            k_pre,
+            m.positions.to(torch.int64).contiguous(),
+            rope,
+            norm.bfloat16().contiguous(),
+            float(eps),
+            k_cache,
+            slots_paged.to(torch.int64).contiguous(),
+            int(ratio),
+            False,
+        )
+        return k_cache, bt
+
     from vllm.models.deepseek_v41.common.ops import indexer_k_norm_rope_store
+    from .xvendor_dispatch import is_xarch_mode
+
+    if is_xarch_mode():
+        cache = torch.zeros((m.table.numel(), 64, 132), dtype=torch.uint8, device=latent.device)
+        k = linear(latent.detach(), wk, fp8=False).bfloat16()
+        indexer_k_norm_rope_store(k, m.positions, rope, norm, eps, cache, m.slots, ratio, False)
+        page = cache.flatten(1)
+        count = sum(m.counts)
+        values = page[:, : 64 * 128].reshape(-1, 128)[:count].view(torch.float8_e4m3fn).contiguous()
+        scales = page[:, 64 * 128 :].reshape(-1, 4)[:count].view(torch.float32).squeeze(-1).contiguous()
+        return values, scales
 
     cache = torch.zeros((m.table.numel(), 64, 68), dtype=torch.uint8, device=latent.device)
     k = linear(latent.detach(), wk, fp8=False).bfloat16()
@@ -152,10 +246,51 @@ def index_keys(latent, wk, norm, rope, ratio, eps, m):
 
 def index_topk(q, w, keys, rope, ratio, emit, candidates=None, *, m=None):
     """One batched MQA/top-k call; per-row key starts retain document-local columns."""
+    from .xvendor_dispatch import get_xv, is_xvendor_mode
+
+    if is_xvendor_mode():
+        xv = get_xv()
+        rows = q.shape[0]
+        positions = (
+            torch.arange(rows, device=q.device, dtype=torch.int64)
+            if m is None
+            else m.query_positions.to(torch.int64)
+        )
+        t2r = (
+            torch.zeros((rows,), device=q.device, dtype=torch.int32)
+            if m is None
+            else m.query_requests.to(torch.int32)
+        )
+        idx_q_fp8, idx_w_f32 = xv.indexer_q_rope_quant_exact(
+            q.bfloat16().contiguous(),
+            positions.contiguous(),
+            rope,
+            w.bfloat16().contiguous(),
+            float(128**-0.5),
+            float(32**-0.5),
+        )
+        k_cache, bt = keys
+        max_keys = max(1, max(m.counts, default=1) if m is not None else (rows // max(ratio, 1)))
+        topk = torch.full((rows, 512), -1, device=q.device, dtype=torch.int32)
+        xv.indexer_score_topk_exact(
+            idx_q_fp8,
+            idx_w_f32,
+            k_cache,
+            bt,
+            t2r.contiguous(),
+            positions.contiguous(),
+            topk,
+            int(max_keys),
+            512,
+            int(ratio),
+            False,
+        )
+        return topk
+
     from vllm.model_executor.kernels.batch_invariant import top_k_per_row_prefill_index_order
     from vllm.model_executor.layers.sparse_attn_indexer import as_fp32_logits
     from vllm.models.deepseek_v41.common.ops import fused_indexer_q_rope_quant
-    from vllm.utils.deep_gemm import fp8_fp4_mqa_logits, mqa_logits_mx_inputs
+    from .xvendor_dispatch import is_xarch_mode
 
     observer, emit = emit, emit or (lambda *_: None)
     rows = q.shape[0]
@@ -164,6 +299,56 @@ def index_topk(q, w, keys, rope, ratio, emit, candidates=None, *, m=None):
     )
     emit('indexer_q_projection', q)
     emit('indexer_weights_projection', w)
+    if is_xarch_mode():
+        from vllm.model_executor.kernels.batch_invariant import fp8_mqa_logits_xarch
+
+        quant, w = fused_indexer_q_rope_quant(
+            positions, q, rope, w, 128**-0.5, 32**-0.5, use_fp4=False, weights_out_dtype=torch.float32
+        )
+        qvalues, qscales = quant if isinstance(quant, tuple) else (quant, None)
+        values, scales = keys
+        if qscales is not None:
+            w = w * qscales.squeeze(-1).float()
+        starts = (
+            torch.zeros(rows, device=q.device, dtype=torch.int32)
+            if m is None
+            else m.key_starts[m.query_requests]
+        )
+        row_ends = ((positions + 1) // ratio).int()
+        ends = starts + row_ends
+        width = values.shape[0] if m is None else max(m.counts, default=0)
+        chunk_rows = max(1, INDEXER_LOGITS_BYTES // max(4 * width, 1))
+        topk = torch.full((rows, 512), -1, device=q.device, dtype=torch.int32)
+        for lo in range(0, rows, chunk_rows):
+            span = slice(lo, min(lo + chunk_rows, rows))
+            logits = fp8_mqa_logits_xarch(
+                qvalues[span].contiguous(),
+                values.contiguous(),
+                scales.contiguous(),
+                w[span].float().contiguous(),
+                starts[span].contiguous(),
+                ends[span].contiguous(),
+                width,
+            )
+            zero_starts = torch.zeros_like(row_ends[span])
+            if candidates is not None:
+                candidates(logits, zero_starts, row_ends[span], offset=lo)
+            top_k_per_row_prefill_index_order(
+                logits,
+                zero_starts,
+                row_ends[span],
+                topk[span],
+                logits.shape[0],
+                logits.stride(0),
+                logits.stride(1),
+                512,
+                **_zero_starts(),
+            )
+            del logits
+        return topk
+
+    from vllm.utils.deep_gemm import fp8_fp4_mqa_logits, mqa_logits_mx_inputs
+
     quant, w = fused_indexer_q_rope_quant(
         positions, q, rope, w, 128**-0.5, 32**-0.5, use_fp4=True, weights_out_dtype=torch.float32
     )
@@ -326,6 +511,15 @@ def source(attention, x, qr, qa, rope, documents, emit):
             indexer = native.indexer
             weights = (indexer.linear_wq_b.linear.weight, indexer.linear_weights_proj.linear.weight)
         with torch.no_grad():
+            from .xvendor_dispatch import get_xv, is_xvendor_mode
+
+            if is_xvendor_mode():
+                q = linear(qr.detach(), weights[0], fp8=True, activation=None).bfloat16()
+                q = q.reshape(-1, 32, 128)
+                w = get_xv().bf16_linear_exact(
+                    x.detach().bfloat16().contiguous(), weights[1].bfloat16().contiguous(), False
+                )
+                return index_topk(q, w, keys, rope, ratio, observer, None, m=m)
             q = linear(qr.detach(), weights[0], fp8=True, activation=qa).bfloat16()
             q = q.reshape(-1, 32, 128)
             w = linear(x.detach(), weights[1], fp8=False).bfloat16()

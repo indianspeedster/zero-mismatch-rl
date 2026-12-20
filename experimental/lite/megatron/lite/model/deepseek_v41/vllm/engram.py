@@ -23,14 +23,34 @@ def reference(hidden, kv, query, key, eps, mask):
 class _Post(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden, kv, query, key, eps, mask):
-        import triton
-        from vllm.models.deepseek_v41.common.engram import _fused_engram_post_wkv_kernel
-
         copies, width = hidden.shape[-2:]
         h = hidden.reshape(-1, copies, width).contiguous()
         v = kv.reshape(h.shape[0], -1).contiguous()
         q, k = query.bfloat16().contiguous(), key.bfloat16().contiguous()
         active = None if mask is None else mask.reshape(-1).contiguous()
+        from .xvendor_dispatch import get_xv, is_xarch_mode, is_xvendor_mode
+
+        if is_xvendor_mode():
+            out = get_xv().engram_post_wkv_exact(
+                h.bfloat16(), v.bfloat16(), q, k, active, int(h.shape[0]), float(eps), 1e-6
+            )
+            ctx.save_for_backward(hidden, kv, query, key)
+            ctx.eps, ctx.mask = eps, mask
+            return out.to(hidden.dtype).reshape_as(hidden)
+
+        if is_xarch_mode():
+            from vllm.model_executor.kernels.batch_invariant import engram_post_wkv_xarch
+
+            out = engram_post_wkv_xarch(
+                h.bfloat16(), v.bfloat16(), q, k, active, int(h.shape[0]), float(eps), 1e-6
+            )
+            ctx.save_for_backward(hidden, kv, query, key)
+            ctx.eps, ctx.mask = eps, mask
+            return out.to(hidden.dtype).reshape_as(hidden)
+
+        import triton
+        from vllm.models.deepseek_v41.common.engram import _fused_engram_post_wkv_kernel
+
         out = torch.empty_like(h)
         block = triton.next_power_of_2(width)
         _fused_engram_post_wkv_kernel[(h.shape[0] * copies,)](

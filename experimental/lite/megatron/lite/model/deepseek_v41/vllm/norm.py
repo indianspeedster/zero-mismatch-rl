@@ -8,10 +8,25 @@ class _RMSNorm(torch.autograd.Function):
     def forward(ctx, x, weight, eps):
         if not x.is_cuda:
             raise RuntimeError("Deployment RMS norm requires CUDA")
-        from vllm.model_executor.kernels.batch_invariant import rms_norm_cuda
-
         ctx.save_for_backward(x, weight)
         ctx.eps = eps
+        from .xvendor_dispatch import get_xv, is_xarch_mode, is_xvendor_mode
+
+        if is_xvendor_mode():
+            out = get_xv().rmsnorm_exact(
+                x.reshape(-1, x.shape[-1]).bfloat16().contiguous(),
+                weight.bfloat16().contiguous(),
+                float(eps),
+            )
+            return out.to(x.dtype).reshape_as(x)
+        if is_xarch_mode():
+            from vllm.model_executor.kernels.batch_invariant import rms_norm_xarch
+
+            return rms_norm_xarch(
+                x.reshape(-1, x.shape[-1]).contiguous(), weight.bfloat16().to(x.dtype), eps
+            ).reshape_as(x)
+        from vllm.model_executor.kernels.batch_invariant import rms_norm_cuda
+
         return rms_norm_cuda(
             x.reshape(-1, x.shape[-1]), weight.bfloat16().to(x.dtype), eps
         ).reshape_as(x)

@@ -44,15 +44,78 @@ class _Joint(torch.autograd.Function):
     def forward(ctx, values, pre, gamma, fn, scale, base, output, residual, post, comb, options):
         if not values.is_cuda:
             raise RuntimeError("Deployment mHC overlap requires CUDA")
+        eps, hc_eps, sinkhorn_eps, iterations, broadcast, pending = options
+        copies, width = values.shape[-2:]
+        ctx.save_for_backward(values, pre, gamma, fn, scale, base, output, residual, post, comb)
+        ctx.options = options
+        prefix = values.shape[:-2]
+
+        from .xvendor_dispatch import (
+            build_exact_mhc_broadcast_weight_mlite,
+            get_xv,
+            is_xvendor_mode,
+        )
+
+        if is_xvendor_mode():
+            xv = get_xv()
+            if pending:
+                stream = xv.mhc_post_exact(
+                    output.reshape(-1, width).bfloat16().contiguous(),
+                    residual.reshape(-1, copies, width).bfloat16().contiguous(),
+                    post.reshape(-1, copies, 1).float().contiguous(),
+                    comb.reshape(-1, copies, copies).float().contiguous(),
+                )
+                new_post, new_comb, normed, new_pre = xv.mhc_pre_delayed_exact(
+                    stream,
+                    fn.float().contiguous(),
+                    scale.float().contiguous(),
+                    base.float().contiguous(),
+                    float(eps),
+                    float(hc_eps),
+                    float(hc_eps),
+                    2.0,
+                    int(iterations),
+                    pre.reshape(-1, copies).float().contiguous(),
+                    None,
+                    gamma.bfloat16().contiguous(),
+                    float(eps),
+                )
+            else:
+                stream = values.reshape(-1, copies, width).bfloat16().contiguous()
+                if broadcast:
+                    fn_eff = build_exact_mhc_broadcast_weight_mlite(fn, copies, width)
+                    pre_arg, x_arg = None, stream[:, 0].contiguous()
+                else:
+                    fn_eff = fn.float().contiguous()
+                    pre_arg, x_arg = pre.reshape(-1, copies).float().contiguous(), None
+                new_post, new_comb, normed, new_pre = xv.mhc_pre_delayed_exact(
+                    stream,
+                    fn_eff,
+                    scale.float().contiguous(),
+                    base.float().contiguous(),
+                    float(eps),
+                    float(hc_eps),
+                    float(sinkhorn_eps),
+                    2.0,
+                    int(iterations),
+                    pre_arg,
+                    x_arg,
+                    gamma.bfloat16().contiguous(),
+                    float(eps),
+                )
+            return (
+                stream.to(values.dtype).reshape_as(values),
+                new_pre.reshape(*prefix, copies),
+                new_post.reshape(*prefix, copies),
+                new_comb.reshape(*prefix, copies, copies),
+                normed.to(values.dtype).reshape(*prefix, width),
+            )
+
         from vllm.models.deepseek_v41.nvidia.ops.mhc import (
             mhc_pre_delayed_overlap,
             mhc_shifted_post_pre,
         )
 
-        eps, hc_eps, sinkhorn_eps, iterations, broadcast, pending = options
-        copies, width = values.shape[-2:]
-        ctx.save_for_backward(values, pre, gamma, fn, scale, base, output, residual, post, comb)
-        ctx.options = options
         kwargs = dict(
             norm_weight=gamma.bfloat16(), norm_eps=eps, stream=torch.cuda.current_stream()
         )
@@ -83,7 +146,6 @@ class _Joint(torch.autograd.Function):
             new_post, new_comb, normed, new_pre = mhc_pre_delayed_overlap(
                 stream, fn, scale, base, eps, hc_eps, sinkhorn_eps, 2.0, iterations, **kwargs
             )
-        prefix = values.shape[:-2]
         return (
             stream.reshape_as(values),
             new_pre.reshape(*prefix, copies),
@@ -142,10 +204,24 @@ class _Post(torch.autograd.Function):
     def forward(ctx, output, residual, post, comb):
         if not residual.is_cuda:
             raise RuntimeError("Deployment mHC post requires CUDA")
-        from vllm.model_executor.kernels.mhc.tilelang import mhc_post_tilelang
-
         ctx.save_for_backward(output, residual, post, comb)
         copies, width = residual.shape[-2:]
+        from .xvendor_dispatch import get_xv, is_xvendor_mode
+
+        if is_xvendor_mode():
+            return (
+                get_xv()
+                .mhc_post_exact(
+                    output.reshape(-1, width).bfloat16().contiguous(),
+                    residual.reshape(-1, copies, width).bfloat16().contiguous(),
+                    post.reshape(-1, copies, 1).float().contiguous(),
+                    comb.reshape(-1, copies, copies).float().contiguous(),
+                )
+                .to(residual.dtype)
+                .reshape_as(residual)
+            )
+        from vllm.model_executor.kernels.mhc.tilelang import mhc_post_tilelang
+
         return mhc_post_tilelang(
             output.reshape(-1, width).contiguous(),
             residual.reshape(-1, copies, width).contiguous(),
@@ -174,10 +250,22 @@ class _Collapse(torch.autograd.Function):
     def forward(ctx, values, pre):
         if not values.is_cuda:
             raise RuntimeError("Deployment mHC collapse requires CUDA")
-        from vllm.model_executor.kernels.batch_invariant import hc_collapse
-
         ctx.save_for_backward(values, pre)
         copies, width = values.shape[-2:]
+        from .xvendor_dispatch import get_xv, is_xvendor_mode
+
+        if is_xvendor_mode():
+            return (
+                get_xv()
+                .hc_collapse_exact(
+                    values.reshape(-1, copies, width).bfloat16().contiguous(),
+                    pre.reshape(-1, copies).float().contiguous(),
+                )
+                .to(values.dtype)
+                .reshape(*values.shape[:-2], width)
+            )
+        from vllm.model_executor.kernels.batch_invariant import hc_collapse
+
         return hc_collapse(
             values.reshape(-1, copies, width).contiguous(), pre.reshape(-1, copies).contiguous()
         ).reshape(*values.shape[:-2], width)
