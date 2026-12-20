@@ -1,0 +1,147 @@
+{
+  "code_branch": "vllm/deepseek-v4.1-flash-v035-xvendor-amd-h200",
+  "code_commit": "ef45e17",
+  "docs_commit": "4b3e325",
+  "so_sha256": {
+    "amd_mi350x_gfx950": "a48dd1a1a09315867e76a640ff55bd4a6e88e1743ade4183d6c4ef812c7b7533",
+    "nvidia_h200_sm90a": "1c0bfd3b59a2d710e60a9a31c853cb43985f62264fbd734e177f127f1c16ca9a"
+  },
+  "num_files": 27,
+  "files": [
+    {
+      "path": "REPORT.md",
+      "bytes": 10113,
+      "sha256": "39b7a52d280f16dcbde2c64ba288a61e2b3aecbd843586180db60d522503536e"
+    },
+    {
+      "path": "bench_dep8_native_bi0.json",
+      "bytes": 12333,
+      "sha256": "35ca65f87b02b8e8d43254e2a3a3ecf3752cb11b47b0c079394fc22fd7289369"
+    },
+    {
+      "path": "bench_dep8_v30_bi1.json",
+      "bytes": 32199,
+      "sha256": "3e0a1dd7099bfaeb9bfdb0336c6b130c53a09bec73f09ab69080183bc14cdb42"
+    },
+    {
+      "path": "bench_dep8_v47_bi1.json",
+      "bytes": 25253,
+      "sha256": "10536a96cb81f8cebe645cb8bff865656f247d6997b2c2d3b06635685a5428a0"
+    },
+    {
+      "path": "bench_dep8_v48_bi1.json",
+      "bytes": 28210,
+      "sha256": "e8edc16ba234d67a30b220ff72f2a7d625793726f9a1947fda08b1800b994efe"
+    },
+    {
+      "path": "contracts_amd_v48.json",
+      "bytes": 2967,
+      "sha256": "4a0698dcc191e341a6edc5825756beb04c4fceaa711ddfacc4d489496984d2a6"
+    },
+    {
+      "path": "contracts_nv_v48.json",
+      "bytes": 2951,
+      "sha256": "c305cca52c8bacbf457557143ecc35d3329047cdc86c7e7f4cef0fb177e6b4b9"
+    },
+    {
+      "path": "engine_concurrency_native_bi0.log",
+      "bytes": 15116,
+      "sha256": "e5f9521a79794a90372d178d14215973edeb4c884eda3340ac517c8b4a75fbab"
+    },
+    {
+      "path": "engine_concurrency_v30_bi1.log",
+      "bytes": 33860,
+      "sha256": "8eef68d0f54af549828dcd8a8f1a8c4bd7c28e33503533d2125372c889cc5353"
+    },
+    {
+      "path": "engine_concurrency_v47_bi1.log",
+      "bytes": 12948,
+      "sha256": "18b53a34916e9dae08adb0f5e6151535ecd1519dc3c7889132c72e7fe595582a"
+    },
+    {
+      "path": "engine_concurrency_v48_bi1.log",
+      "bytes": 27597,
+      "sha256": "2d6f35699f1d769a728bf222a09e9a33689141564416819f6f43f88e0c000ff3"
+    },
+    {
+      "path": "full552b_mlite_rl_summary_h200.json",
+      "bytes": 7341,
+      "sha256": "b0e72503d62f5149e520fbe787bf7c31154da811c168b8febe0713a1a8a6eac6"
+    },
+    {
+      "path": "gpu_uuids_h200_1.txt",
+      "bytes": 620,
+      "sha256": "d830d5f037f51186cb7dc589262740060fa51e9e5b8b0ea0dd68ec27b61963d1"
+    },
+    {
+      "path": "gpu_uuids_mi350x_06.txt",
+      "bytes": 686,
+      "sha256": "cefca90b5fc0a9e050dea125992d170dedf51a15e3524447d188ad66da42bb38"
+    },
+    {
+      "path": "profile_40l_amd_v30.json",
+      "bytes": 3362,
+      "sha256": "8e46269a10071c567acb38710381ec04cbf1ce3e799619436037565c64272cae"
+    },
+    {
+      "path": "profile_40l_amd_v46.json",
+      "bytes": 3351,
+      "sha256": "269b6ca7ad506ec7407c4742def11be333f893cee1eedf39c83a3f2c245812e1"
+    },
+    {
+      "path": "profile_40l_amd_v47.json",
+      "bytes": 3342,
+      "sha256": "f4aeaf012e8eaa80daae6ad28c2f47bb7f9f6aed0818405454fa50837d0dea51"
+    },
+    {
+      "path": "profile_40l_amd_v48.json",
+      "bytes": 3353,
+      "sha256": "adf0be3e98fa862e53250a08175adfbbb09fe1372e55a1305147f30c3d311645"
+    },
+    {
+      "path": "profile_40l_nv_v30.json",
+      "bytes": 3346,
+      "sha256": "41204b6de528ec0a7aa7f6806b495d46663f1ec5e87795fff8d09b4fa60d4a2c"
+    },
+    {
+      "path": "profile_40l_nv_v46.json",
+      "bytes": 3344,
+      "sha256": "d3f213c88612f03e267dabae01e2aba7a4696c3212a12d4fcde338dbfd31e0d2"
+    },
+    {
+      "path": "profile_40l_nv_v48.json",
+      "bytes": 3352,
+      "sha256": "847f36751b71a004909418c5dc73ab9279bd2e42c9325c423ddc325e6d478643"
+    },
+    {
+      "path": "rccl_ep8_microbench_amd.log",
+      "bytes": 12235,
+      "sha256": "c50782cc4629e79ef3bc4a90d349646cf7bd98848a4a3eaf2643d47c253fde32"
+    },
+    {
+      "path": "rollout_step0_native_bi0_amd.json",
+      "bytes": 6340,
+      "sha256": "5de0a5102837e72919ce58b47256b1bbf4918225d0e28769f32dd5199083c737"
+    },
+    {
+      "path": "rollout_step0_v47_amd.json",
+      "bytes": 6875,
+      "sha256": "cba8bcf71449abd8d62f519b7fd3326df86116ed31f1d52a332784fe212e2924"
+    },
+    {
+      "path": "rollout_step0_v48_amd.json",
+      "bytes": 6875,
+      "sha256": "4e88c9f17d6cb6be613110586bbe30d2f5a2f7eb828ec989303bb0d3ba6f052d"
+    },
+    {
+      "path": "step1_v48_amd_reload_gate_result.json",
+      "bytes": 10198,
+      "sha256": "efa1c3f36ba1f956ad803f92bb83c2115aaadf23de12d84b21316eb9302cc27b"
+    },
+    {
+      "path": "step1_v48_gpu_reload_proof_amd.json",
+      "bytes": 6885,
+      "sha256": "58a7599e0f23af2a0798bc76033fb27db283ccf1163a7a88e60389a82f78b9bd"
+    }
+  ]
+}
