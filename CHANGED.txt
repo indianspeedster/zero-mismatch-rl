@@ -1,5 +1,12 @@
-# Paths added by commit 3 (ours). Commits 1-2 are unmodified (vLLM v0.33.0; ef45e17).
+# Paths added by our commits (3 and later). Commits 1-2 are unmodified (vLLM v0.33.0; ef45e17).
+CHANGED.txt
 docs/xvendor_mi300x_mi350x.md
+tests/cross_chip/README.md
+tests/cross_chip/client.py
+tests/cross_chip/compare.py
+tests/cross_chip/make_prompts.py
+tests/cross_chip/tests/mock_server.py
+tests/cross_chip/tests/run_tests.sh
 tests/xvendor_gfx942/compare.py
 tests/xvendor_gfx942/engram_fp8_check.py
 tests/xvendor_gfx942/fix_image.sh
@@ -8,7 +15,6 @@ tests/xvendor_gfx942/input_fingerprint.py
 tests/xvendor_gfx942/preflight.py
 tests/xvendor_gfx942/recorded/contracts_amd_v48.json
 tests/xvendor_gfx942/recorded/contracts_nv_v48.json
-tests/xvendor_gfx942/recorded/manifest.json
 tools/zm_rollout/rollout/apply_chain.py
 tools/zm_rollout/rollout/rope_rollout.py
 tools/zm_rollout/rollout/sitecustomize.py
@@ -21,4 +27,3 @@ tools/zm_rollout/tests/test_delta_chain.py
 tools/zm_rollout/tests/test_rope_rollout.py
 tools/zm_rollout/tests/test_sitecustomize_zm.py
 tools/zm_rollout/zm_rl_lib.py
-CHANGED.txt
