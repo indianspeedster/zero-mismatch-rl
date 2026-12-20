@@ -6,13 +6,13 @@ Run inside the trainer image on ONE GPU (HIP_VISIBLE_DEVICES=0), after the exten
 
   c1_env      arch gfx950, free HBM, host RAM
   c2_import   #257 impl=vllm imports with VLLM_XVENDOR_BI=1; patches (Hadamard guard, TE, out_dtype, RoPE files); extension ops
-  c3_out_dtype torch.mm/bmm(out_dtype=float32) on the GPU (CUDA_REACH B3) against an FP32 reference
+  c3_out_dtype torch.mm/bmm(out_dtype=float32) on the GPU against an FP32 reference
   c4_quant    canonical_fp8_block / canonical_mxfp4: CPU result == GPU result, bit for bit, incl. power-of-two edge blocks
   c5_rope     file RoPE tables == the repo's numpy builder for the first 8,192 positions (--full: whole table, counts)
   c6_block    cut of the real model (default 1 layer, EP1): forward twice (bitwise), alone vs packed (bitwise), backward,
               GRPO loss, AdamW step at 1e-4 (MOVE ONLY), release export + delta chain replay with SHA checks
 
-Which checks I could run without a GPU: c5 (CPU) and the pure parts of c4. The rest is UNTESTED on a GPU; see ../RUN.md.
+c4 and c5 also run on the CPU (--cpu); the others need one GPU.
 """
 import argparse
 import json

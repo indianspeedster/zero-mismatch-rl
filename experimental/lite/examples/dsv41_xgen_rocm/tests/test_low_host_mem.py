@@ -1,4 +1,4 @@
-"""Low-host-mem load (RAM.md): ranks load one at a time; arithmetic of the peak; driver wiring."""
+"""Low-host-mem load: ranks load one at a time; arithmetic of the peak; driver wiring."""
 import ast, json, os, tempfile
 import pytest
 import torch.multiprocessing as mp

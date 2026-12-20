@@ -1,4 +1,4 @@
-"""Tests for the seven step checks (lead's list). Each has a planted fault."""
+"""Tests for the seven per-step checks. Each has a planted fault."""
 import ast, json, math, os, subprocess, sys, tempfile
 from pathlib import Path
 import pytest, torch

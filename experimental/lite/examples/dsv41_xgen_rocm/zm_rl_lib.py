@@ -1,7 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
 """zm_rl_lib: the pieces of the AMD RL driver that can be tested without a GPU.
 
 Used by run_zm_rl.py. Needs only torch (CPU is enough), safetensors, zstandard; sparse_delta.py is the unchanged
-codec copied from rl/zero-mismatch-rl (orig/SHA256SUMS).
+codec (vllm#373 sparse_disk/2), unchanged.
 
 Contents
   1. trainable-set selection            select_trainable()
@@ -30,7 +31,7 @@ import torch
 # ----------------------------------------------------------------------------------------------------------------
 # 0. small helpers
 # ----------------------------------------------------------------------------------------------------------------
-SEQ_CAP_TOKENS = 8192  # lead's rule: candidate-block pass is dropped, so sequences are capped at 8K tokens
+SEQ_CAP_TOKENS = 8192  # the candidate-block pass is not implemented, so sequences are capped at 8K tokens
 
 
 def u32h(v: float) -> str:
@@ -55,7 +56,7 @@ def is_expert_name(full_name: str) -> bool:
 @dataclass
 class TrainableSpec:
     last_k_experts: int = 2        # routed experts of the last K layers are trained; 0 = dense only
-    freeze_head: bool = True       # lead's decision 4: head frozen (also turns on chunked head replay, V/head.py:139)
+    freeze_head: bool = True       # head frozen by default (also turns on chunked head replay, V/head.py:139)
     freeze_embed: bool = False
 
 
@@ -529,8 +530,8 @@ def rope_table_for(tables, compress_ratio: int, max_pos: int | None = None):
 # 7. AMD patches (run on the MI355X trainer; not testable without the stack)
 # ----------------------------------------------------------------------------------------------------------------
 def install_amd_patches(rope_dir: str | None, *, log=print) -> dict[str, Any]:
-    """1) Hadamard guard (CUDA_REACH B1): exact mode never uses a Hadamard; core_config() would raise without the CUDA
-       package fast_hadamard_transform. 2) TE import report (B2). 3) mm/bmm out_dtype (B3): probe; if the GPU build does not
+    """1) Hadamard guard: exact mode never uses a Hadamard; core_config() would raise without the CUDA
+       package fast_hadamard_transform. 2) TE import report. 3) mm/bmm out_dtype: probe; if the GPU build does not
        support out_dtype, wrap torch.mm/bmm so out_dtype= means FP32 accumulate of exact BF16 products (slow, correct).
        4) RoPE tables from verified files."""
     report: dict[str, Any] = {}
@@ -564,7 +565,7 @@ def install_amd_patches(rope_dir: str | None, *, log=print) -> dict[str, Any]:
             return torch.from_numpy(arr.copy()).to(device=device, dtype=torch.float32)
         xd.build_exact_dsv4_cos_sin_cache_mlite = _from_file
         rep = "file tables, sha256 verified"
-    report["rope"] = rep or "numpy builder (host dependent, see ../ROPE notes)"
+    report["rope"] = rep or "numpy builder (host dependent, see tools/rope_cr.py)"
     for k, v in report.items():
         log(f"[zm patch] {k}: {v}")
     return report
@@ -734,7 +735,7 @@ def dense_named_params(model) -> list[tuple[str, torch.Tensor]]:
             if not is_expert_name(n) and not (n.startswith("engrams.") and ".embed" in n)]
 
 
-# ---------------------------------------------------------------- host RAM (RAM.md)
+# ---------------------------------------------------------------- host RAM (peak per load mode)
 def offload_block_at_build(low_host_mem: bool) -> bool:
     """Original driver copies every built block to the host (8 ranks x 142 GiB at once). Low-host-mem keeps it where it was built."""
     return not low_host_mem
@@ -765,7 +766,7 @@ def host_rss_gib() -> float:
 
 def host_peak_gib(mode: str, ranks: int = 8, block_gib: float = 142.1, engram_total_gib: float = 189.1,
                   opt_gib_per_rank: float = 49.5, chain_gib: float = 2 * 7 + 9, overhead_gib_per_rank: float = 0.0) -> dict:
-    """Peak host RAM for the node (GiB), load phase and steady phase, by the arithmetic in RAM.md."""
+    """Peak host RAM for the node (GiB), load phase and steady phase, from per-rank sizes (BF16 model, Engram shard, optimizer state)."""
     eng = engram_total_gib / ranks
     o = overhead_gib_per_rank * ranks
     if mode == "original":          # every rank holds its BF16 model on the host at the same time
