@@ -32,12 +32,12 @@ same ids. Totals: 260 requests, 180,496 generated tokens (16 / 5,534 for the
 ## 2. Server, exact INT8 route (8 GPUs, each chip)
 
 ```bash
-docker run -d --name xv-exact --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host \
+docker run -d --init --name xv-exact --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host \
   --security-opt seccomp=unconfined -p 127.0.0.1:8000:8000 \
   -v $REPO:/repo:ro -v $MODEL_DIR:/model:ro -v $XV_SO:/ext/dsv41_xvendor_C.so:ro \
   -e VLLM_XVENDOR_BI=1 -e VLLM_XVENDOR_EXT_SO=/ext/dsv41_xvendor_C.so \
   -e PYTHONPATH=/repo/vllm/model_executor/xvendor_dsv41:/repo/vllm/model_executor \
-  -e VLLM_USE_V2_MODEL_RUNNER=1 -e HF_HUB_OFFLINE=1 \
+  -e VLLM_USE_V2_MODEL_RUNNER=1 -e HF_HUB_OFFLINE=1 -e VLLM_ENGINE_READY_TIMEOUT_S=3600 \
   --entrypoint vllm vllm/vllm-openai-rocm@sha256:4fcd39b758b660c4e9c345c021e2ea8f0ccdb31e3c32507d676cc3005ae83fba \
   serve /model --served-model-name dsv41 --data-parallel-size 8 --enable-expert-parallel \
   --max-model-len 8192 --trust-remote-code --no-enable-prefix-caching --gpu-memory-utilization 0.80
@@ -45,8 +45,12 @@ docker run -d --name xv-exact --device=/dev/kfd --device=/dev/dri --group-add vi
 
 The image is vLLM v0.33.0 for ROCm, pinned by digest. `$REPO` = this checkout, `$MODEL_DIR` = the DeepSeek-V4.1-Flash checkpoint,
 `$XV_SO` = `dsv41_xvendor_C.so` built for the chip (`XVENDOR_AMD_ARCH=gfx942` or
-`gfx950`). The negative control is the same command without the four
-`VLLM_XVENDOR_*`/`PYTHONPATH` variables.
+`gfx950`). Start-up took about 9 to 13
+minutes in our runs, so the ready timeout is raised above its 600 s default.
+
+The negative control is the same command without the `VLLM_XVENDOR_*` and
+`PYTHONPATH` variables and with `-e VLLM_ROCM_USE_AITER=1`: in our runs, v0.33.0
+did not start with its default settings on either chip.
 
 ## 3. Runs (each chip; `C="python3 client.py --base-url $URL --model dsv41"`)
 
