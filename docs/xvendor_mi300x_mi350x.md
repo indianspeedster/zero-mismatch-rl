@@ -71,3 +71,11 @@ start (`VLLM_XVENDOR_SPARSE_DELTA_DIR`). Tests: `tools/zm_rollout/tests`
 - Contracts: 28/28 digests equal on MI300X, MI350X and H200.
 - Full 552B model, step 0: log-prob bits equal MI300X vs MI350X (32/32
   requests), Engram check 0 differences.
+
+## Faster BF16 routes (optional)
+
+`tools/bf16_route/` replaces the dense MXFP8 linears and the routed-expert GEMMs
+with BF16 Triton routes that give equal bits on MI300X and MI350X (different
+bits from the INT8 route). Switched on with `VLLM_XVENDOR_DENSE=bf16` and
+`VLLM_XVENDOR_MOE=ogs`; see its README for the one-GPU contracts and the
+180,496-token check with both on.
